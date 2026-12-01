@@ -37,15 +37,18 @@ export default function App() {
       switch (name) {
         case 'play':
           if (!cassetteIn) {
-            // putting the tape in is part of pressing play
+            // Insert AND start playback in the same gesture. iOS only allows
+            // play() from inside a user gesture, and deferring it behind the
+            // insert animation breaks that chain — on a phone the audio then
+            // silently never starts. The insert animation can still play out.
             setCassetteIn(true);
+            deck.play();
             playSfx('insert');
-            window.setTimeout(() => deck.play(), 1250);
           } else if (playing) {
             deck.pause();
           } else {
-            playSfx('play');
             deck.play();
+            playSfx('play');
           }
           break;
         case 'stop':
@@ -67,10 +70,11 @@ export default function App() {
   );
 
   const chooseTrack = (sideIdx: number, n: number) => {
+    // Same rule as PLAY: never defer playback behind a timer, or iOS refuses it.
     if (!cassetteIn) {
       setCassetteIn(true);
+      deck.selectTrack(sideIdx, n);
       playSfx('insert');
-      window.setTimeout(() => deck.selectTrack(sideIdx, n), 1250);
       return;
     }
     deck.selectTrack(sideIdx, n);
@@ -125,12 +129,17 @@ export default function App() {
             onTransport={onTransport}
             elapsedRef={elapsedRef}
           />
+        </section>
+
+        {/* Below the canvas, never over it: an overlay here sits on top of the
+            deck and reads as a stray green arc across the artwork. */}
+        <div className="deck-cta">
           {!cassetteIn && (
             <button className="insert-prompt" onClick={insert}>
               ⤓ Put the cassette in
             </button>
           )}
-        </section>
+        </div>
 
         <section className="transport" aria-label="Transport">
           <div className="now">

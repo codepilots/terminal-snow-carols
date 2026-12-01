@@ -8,7 +8,7 @@ const H = 650; // 10 : 6.35 — the real proportions of a compact cassette
 // Window bounds in texture pixels. The reels are centred at z=0 with a maximum
 // pack radius of 1.95 units, so the window must clear ±1.95 units vertically
 // (= ±199px) and ±4.25 units horizontally (= ±435px).
-const WIN = { x: 66, y: 118, w: W - 132, h: 414 };
+const WIN = { x: 66, y: 108, w: W - 132, h: 434 };
 
 function roundRect(
   ctx: CanvasRenderingContext2D,
@@ -125,4 +125,31 @@ export function makeLabelTexture(side: Side): THREE.CanvasTexture {
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 8;
   return tex;
+}
+
+/**
+ * Label for a transport key. Transparent background so the key's own material
+ * still shows through, with the function name on top.
+ */
+export function makeKeyTexture(label: string): THREE.CanvasTexture {
+  const S = 256;
+  const c = document.createElement('canvas');
+  c.width = S;
+  c.height = S;
+  const ctx = c.getContext('2d')!;
+  ctx.clearRect(0, 0, S, S);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const size = label.length > 5 ? 40 : label.length > 4 ? 48 : 58;
+  ctx.font = `600 ${size}px ui-monospace, Menlo, monospace`;
+  // The keys are light metal, so the label has to be DARK — light text on a
+  // light key is invisible at the size these render on a phone.
+  ctx.fillStyle = 'rgba(255,255,255,0.55)';
+  ctx.fillText(label, S / 2 + 1.5, S / 2 + 2.5);
+  ctx.fillStyle = '#20262e';
+  ctx.fillText(label, S / 2, S / 2);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 4;
+  return t;
 }
