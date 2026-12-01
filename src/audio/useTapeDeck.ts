@@ -2,7 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { album } from '../data/album';
 import type { Track } from '../types';
 
-export const audioUrl = (file: string) => `${album.base}/${file}`;
+// The MP3s ship with the site (public/album), so they are served same-origin.
+// BASE_URL keeps the path correct for a GitHub Pages project site, which is
+// served under /<repo>/.
+export const audioUrl = (file: string) => `${import.meta.env.BASE_URL}${album.base}/${file}`;
 
 export type DeckStatus = 'stopped' | 'playing' | 'paused';
 

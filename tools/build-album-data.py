@@ -16,7 +16,12 @@ SITE = HOME / "projects/terminal-snow-carols"
 REF = SITE / ".ref"
 
 album_json = json.loads((REF / "album.json").read_text())
-BASE = album_json["base"]
+# The audio ships with the site rather than streaming from the GitHub release.
+# Release assets come back as application/octet-stream with
+# `content-disposition: attachment`, which iOS Safari will refuse to play; served
+# same-origin from Pages the same files arrive as audio/mpeg. tools/fetch-album.sh
+# pulls them and checks them against album.json's sha256.
+BASE = "album"
 
 notes = (REF / "NOTES.md").read_text()
 

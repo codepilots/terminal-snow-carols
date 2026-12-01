@@ -7,7 +7,7 @@ export const album: Album = {
   "artist": "The Terminal Snow Elves",
   "tagline": "One winter's day in the elf village from Terminal Snow",
   "blurb": "One winter's day in the elf village from Terminal Snow, the Omarchy plugin that lets it snow on your terminal windows. It starts before breakfast with the brooms and shovels and ends at night with the whole village singing round the tree, the song the elves sing on your screen. Each song borrows a different sound from ten years of the pop charts, from stomp-clap folk to funk, synth-pop, neo-soul and gospel, and every one of them is sung by the village choir and its soloists.",
-  "base": "https://github.com/codepilots/omarchy-terminal-snow/releases/download/album-1",
+  "base": "album",
   "licence": "MIT",
   "made_with": "ACE-Step 1.5 (acestep-v15-turbo + acestep-5Hz-lm-0.6B), rendered locally",
   "sections": [

@@ -34,15 +34,14 @@ Put the cassette in, press play, and watch the tape wind from one reel to the ot
 
 ## Where the audio lives
 
-The tracks, artwork and lyrics are **not** in this repo. They are read from the album's release
-assets on the Terminal Snow repo, which is the canonical published copy:
+The album audio and artwork ship **with this site**, under `public/album/`, and are fetched
+by `tools/fetch-album.sh` from the album's release on the Terminal Snow repo, verifying every
+file against the canonical `sha256` in `album.json`.
 
-```
-https://github.com/codepilots/omarchy-terminal-snow/releases/download/album-1/<file>
-```
-
-That keeps this repo tiny and means the site can never drift out of sync with the release.
-Seeking works because GitHub serves release assets with byte-range support.
+They are deliberately not streamed from the release at runtime. Release assets are served as
+`application/octet-stream` with `content-disposition: attachment`, and **iOS Safari refuses to
+play a media element served that way**. Served same-origin from GitHub Pages the identical
+files arrive as `audio/mpeg`, so the player works on a phone. Cost: ~64 MB in the repo.
 
 ## Data pipeline
 
