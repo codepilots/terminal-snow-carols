@@ -918,7 +918,13 @@ export default function Deck(props: DeckProps) {
       shadows={{ type: THREE.PCFSoftShadowMap }}
       dpr={[1, 2]}
       gl={{ antialias: false, alpha: true }}
-      camera={{ fov: 34, position: [0, 16, 14] }}
+      // near/far bracket the scene tightly. The camera never comes closer
+      // than ~6 units, and the default 0.1 near plane spent most of the depth
+      // buffer in front of it, leaving the label, screws and capstan holes
+      // (3-6 thousandths of a unit off the shell) close to z-fighting on
+      // phones, where the camera sits farther back and some GPUs have
+      // shallower depth buffers.
+      camera={{ fov: 34, position: [0, 16, 14], near: 1, far: 600 }}
     >
       <FitCamera cassetteIn={props.cassetteIn} />
       <Scene {...props} />

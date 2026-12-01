@@ -26,6 +26,10 @@ export default function App() {
   const flipped = deck.sideIndex === 1;
   const side = deck.side;
   const playing = deck.status === 'playing';
+  // Side A ends in 30 s of blank tape so both sides run the same length. On a
+  // phone, silence with "Ready" showing reads as "it stopped playing", so say
+  // what is happening and when the music resumes.
+  const inLeader = deck.segIndex >= 0 && deck.segments[deck.segIndex]?.kind === 'pad';
 
   const insert = useCallback(() => {
     setCassetteIn(true);
@@ -145,7 +149,15 @@ export default function App() {
           <div className="now">
             <span className="now-side">SIDE {side.id}</span>
             <span className="now-title">
-              {deck.track ? `${deck.track.n}. ${deck.track.title}` : cassetteIn ? 'Ready' : 'No tape'}
+              {deck.track
+                ? `${deck.track.n}. ${deck.track.title}`
+                : inLeader
+                  ? deck.autoReverse
+                    ? `Blank leader · side ${flipped ? 'A' : 'B'} in ${fmt(side.totalSeconds - deck.elapsed)}`
+                    : 'Blank leader'
+                  : cassetteIn
+                    ? 'Ready'
+                    : 'No tape'}
             </span>
             <span className="now-time">
               {fmt(deck.elapsed)} / {fmt(side.totalSeconds)}

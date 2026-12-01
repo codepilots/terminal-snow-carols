@@ -157,13 +157,19 @@ export function makeLabelTexture(side: Side): THREE.CanvasTexture {
 
   // ---- ruled write-in lines below the window ------------------------------
   const below = win.y + win.h;
+  // The second line shares its height with the right-aligned small print
+  // under the running time, so it stops short of it. At full width the track
+  // list and the ruling ran into "… · NR OFF · TYPE II".
+  ctx.font = `500 26px ${MONO}`;
+  const smallPrint = `${side.subtitle.toUpperCase()} · NR OFF · TYPE II`;
+  const line2End = W - 60 - ctx.measureText(smallPrint).width - 48;
   ctx.strokeStyle = 'rgba(80,70,52,0.35)';
   ctx.lineWidth = 2;
   for (let i = 0; i < 2; i++) {
     const y = below + 70 + i * 62;
     ctx.beginPath();
     ctx.moveTo(470, y);
-    ctx.lineTo(W - 460, y);
+    ctx.lineTo(i === 0 ? W - 460 : Math.min(W - 460, line2End), y);
     ctx.stroke();
   }
   // the track list, "written" on the lines in the label's own ink
@@ -175,7 +181,7 @@ export function makeLabelTexture(side: Side): THREE.CanvasTexture {
     .filter(Boolean) as string[];
   const half = Math.ceil(titles.length / 2);
   ctx.fillText(titles.slice(0, half).join(' · '), 476, below + 62, W - 950);
-  ctx.fillText(titles.slice(half).join(' · '), 476, below + 124, W - 950);
+  ctx.fillText(titles.slice(half).join(' · '), 476, below + 124, Math.min(W - 950, line2End - 6 - 476));
 
   ctx.fillStyle = '#2b2a26';
   ctx.font = `800 92px ${SANS}`;
@@ -185,7 +191,7 @@ export function makeLabelTexture(side: Side): THREE.CanvasTexture {
   ctx.fillText(fmt(side.totalSeconds), W - 60, below + 96);
   ctx.font = `500 26px ${MONO}`;
   ctx.fillStyle = '#6b6353';
-  ctx.fillText(`${side.subtitle.toUpperCase()} · NR OFF · TYPE II`, W - 60, below + 134);
+  ctx.fillText(smallPrint, W - 60, below + 134);
 
   // ---- window: printed frame, then punched through ------------------------
   ctx.strokeStyle = '#1b2a2a';
@@ -231,8 +237,13 @@ export function makeLabelTexture(side: Side): THREE.CanvasTexture {
 }
 
 /**
- * Engraved legend for a transport key: transparent, dark ink with a light
- * lower-edge highlight so it reads as cut into the cap rather than floating.
+ * Printed legend for a transport key: the function's symbol, large, with its
+ * name underneath, in dark ink with a light lower-edge highlight so it reads as
+ * cut into the cap rather than floating. At phone size a key face is only
+ * ~40 CSS px across, so a word alone shrank to ~4 px letters; the symbol is
+ * what a real deck relies on and stays readable at that size. Symbols are
+ * drawn as paths, not font glyphs, so they don't depend on the device having
+ * the media-control characters.
  */
 export function makeKeyTexture(label: string): THREE.CanvasTexture {
   const S = 512;
@@ -241,18 +252,90 @@ export function makeKeyTexture(label: string): THREE.CanvasTexture {
   c.height = S;
   const ctx = c.getContext('2d')!;
   ctx.clearRect(0, 0, S, S);
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  const size = label.length > 4 ? 92 : 112;
-  ctx.font = `700 ${size}px ${SANS}`;
-  ctx.fillStyle = 'rgba(255,255,255,0.35)';
-  ctx.fillText(label, S / 2, S / 2 + 4);
-  ctx.fillStyle = '#07090b';
-  ctx.fillText(label, S / 2, S / 2);
+
+  const ink = '#07090b';
+  const emboss = 'rgba(255,255,255,0.35)';
+  const draw = (dy: number) => {
+    drawKeySymbol(ctx, label, S / 2, 190 + dy, 150);
+    ctx.fill();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    // fit the word to 84% of the face width, capped so short words don't balloon
+    let size = 128;
+    ctx.font = `800 ${size}px ${SANS}`;
+    const w = ctx.measureText(label).width;
+    if (w > S * 0.84) size = Math.floor((size * S * 0.84) / w);
+    ctx.font = `800 ${size}px ${SANS}`;
+    ctx.fillText(label, S / 2, 392 + dy);
+  };
+  ctx.fillStyle = emboss;
+  draw(5);
+  ctx.fillStyle = ink;
+  draw(0);
+
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
   t.anisotropy = 16;
   return t;
+}
+
+/** Builds (but does not fill) the path for a key's symbol, centred on cx, cy. */
+function drawKeySymbol(ctx: CanvasRenderingContext2D, label: string, cx: number, cy: number, h: number) {
+  const half = h / 2;
+  const tri = (x0: number, dir: 1 | -1, w: number) => {
+    // a play-style triangle whose flat side is at x0, pointing in `dir`
+    ctx.moveTo(x0, cy - half);
+    ctx.lineTo(x0 + dir * w, cy);
+    ctx.lineTo(x0, cy + half);
+    ctx.closePath();
+  };
+  ctx.beginPath();
+  switch (label) {
+    case 'PLAY':
+      tri(cx - h * 0.42, 1, h * 0.86);
+      break;
+    case 'FF':
+      tri(cx - h * 0.72, 1, h * 0.72);
+      tri(cx, 1, h * 0.72);
+      break;
+    case 'REW':
+      tri(cx + h * 0.72, -1, h * 0.72);
+      tri(cx, -1, h * 0.72);
+      break;
+    case 'STOP':
+      ctx.rect(cx - half * 0.92, cy - half * 0.92, h * 0.92, h * 0.92);
+      break;
+    case 'EJECT': {
+      const w = h * 1.1;
+      ctx.moveTo(cx - w / 2, cy + half * 0.18);
+      ctx.lineTo(cx, cy - half);
+      ctx.lineTo(cx + w / 2, cy + half * 0.18);
+      ctx.closePath();
+      ctx.rect(cx - w / 2, cy + half * 0.46, w, half * 0.42);
+      break;
+    }
+    case 'FLIP': {
+      // two arrows, one up and one down, side by side
+      const aw = h * 0.5;
+      const stem = h * 0.16;
+      for (const [x, up] of [[cx - aw * 0.62, true], [cx + aw * 0.62, false]] as const) {
+        const s = up ? -1 : 1;
+        const tip = cy + s * half;
+        const base = cy + s * (half - aw * 0.75);
+        ctx.moveTo(x, tip);
+        ctx.lineTo(x + aw / 2, base);
+        ctx.lineTo(x + stem / 2, base);
+        ctx.lineTo(x + stem / 2, cy - s * half);
+        ctx.lineTo(x - stem / 2, cy - s * half);
+        ctx.lineTo(x - stem / 2, base);
+        ctx.lineTo(x - aw / 2, base);
+        ctx.closePath();
+      }
+      break;
+    }
+    default:
+      break;
+  }
 }
 
 /** Printed legend for the deck's top plate (brand, model, small print). */
