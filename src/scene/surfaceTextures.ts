@@ -52,17 +52,17 @@ function canvas(size = SIZE) {
   return { c, ctx: c.getContext('2d')! };
 }
 
-function toTexture(c: HTMLCanvasElement, srgb: boolean) {
+function toTexture(c: HTMLCanvasElement, srgb: boolean, anisotropy = 8) {
   const t = new THREE.CanvasTexture(c);
   t.wrapS = THREE.RepeatWrapping;
   t.wrapT = THREE.RepeatWrapping;
   t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-  t.anisotropy = 8;
+  t.anisotropy = anisotropy;
   return t;
 }
 
 /** Sobel-ish normal map from a height field. */
-function normalFromHeight(size: number, height: Float32Array, strength: number) {
+function normalFromHeight(size: number, height: Float32Array, strength: number, anisotropy = 8) {
   const { c, ctx } = canvas(size);
   const img = ctx.createImageData(size, size);
   const at = (x: number, y: number) =>
@@ -85,11 +85,11 @@ function normalFromHeight(size: number, height: Float32Array, strength: number) 
     }
   }
   ctx.putImageData(img, 0, 0);
-  return toTexture(c, false);
+  return toTexture(c, false, anisotropy);
 }
 
 /** Grey map from a field, with optional contrast. */
-function greyFromField(size: number, field: Float32Array, lo: number, hi: number) {
+function greyFromField(size: number, field: Float32Array, lo: number, hi: number, anisotropy = 8) {
   const { c, ctx } = canvas(size);
   const img = ctx.createImageData(size, size);
   for (let i = 0; i < size * size; i++) {
@@ -99,7 +99,7 @@ function greyFromField(size: number, field: Float32Array, lo: number, hi: number
     img.data[o + 3] = 255;
   }
   ctx.putImageData(img, 0, 0);
-  return toTexture(c, false);
+  return toTexture(c, false, anisotropy);
 }
 
 /**
@@ -107,7 +107,7 @@ function greyFromField(size: number, field: Float32Array, lo: number, hi: number
  * and fingerprint layer. Dust shows up in roughness, not colour, which is how
  * it reads as dust rather than dirt.
  */
-export function brushedMetalMaps(size = SIZE) {
+export function brushedMetalMaps(size = SIZE, anisotropy = 8) {
   const height = new Float32Array(size * size);
   const rough = new Float32Array(size * size);
   const albedo = new Float32Array(size * size);
@@ -120,14 +120,19 @@ export function brushedMetalMaps(size = SIZE) {
       // rather than reading as a brushed finish. Roughness stays low so the
       // metal actually mirrors the studio softbox — a rough metal just looks
       // like matte plastic.
-      const streak = fbm(x * 0.012, y * 0.9, 7, 2);
-      const broad = fbm(x * 0.03, y * 0.03, 23, 3);
-      const d = fbm(x * 0.9, y * 0.9, 41, 2);
-      const dust = d > 0.88 ? (d - 0.88) / 0.12 : 0;
+      // Field side, at 1920 px: the old per-texel "dust" term (fbm at 0.9
+      // cycles/texel, thresholded) rendered as white glitter across the whole
+      // plate. Smudges now live only in low-frequency roughness.
+      // Only streaks along the grain. Isotropic value-noise terms ("broad",
+      // smudges) showed up at 1080p as a honeycomb of blotches, because each
+      // RoundedBox face stretches the whole map across it.
+      const streak = fbm(x * 0.004, y * 0.16, 7, 3);
+      const fine = fbm(x * 0.01, y * 0.5, 29, 1);
+      const drift = fbm(x * 0.0015, y * 0.004, 23, 2);
 
-      height[i] = streak * 0.5 + broad * 0.2;
-      rough[i] = 0.13 + streak * 0.1 + broad * 0.05 + dust * 0.3;
-      albedo[i] = 0.86 + streak * 0.07 + broad * 0.05 - dust * 0.2;
+      height[i] = streak * 0.6 + fine * 0.2;
+      rough[i] = 0.2 + streak * 0.07 + fine * 0.03 + drift * 0.04;
+      albedo[i] = 0.9 + streak * 0.05 + fine * 0.02 + drift * 0.03;
     }
   }
 
@@ -144,9 +149,9 @@ export function brushedMetalMaps(size = SIZE) {
   ctx.putImageData(img, 0, 0);
 
   return {
-    map: toTexture(c, true),
-    roughnessMap: greyFromField(size, rough, 0, 1),
-    normalMap: normalFromHeight(size, height, 10),
+    map: toTexture(c, true, anisotropy),
+    roughnessMap: greyFromField(size, rough, 0, 1, anisotropy),
+    normalMap: normalFromHeight(size, height, 10, anisotropy),
   };
 }
 
@@ -161,13 +166,12 @@ export function mouldedPlasticMaps(size = SIZE) {
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const i = y * size + x;
-      const peel = fbm(x * 0.28, y * 0.28, 3, 4);
+      // No thresholded per-texel dust: at a large canvas it reads as glitter.
+      const peel = fbm(x * 0.14, y * 0.14, 3, 3);
       const flow = fbm(x * 0.012, y * 0.05, 19, 3);
-      const d = fbm(x * 1.1, y * 1.1, 53, 2);
-      const dust = d > 0.85 ? (d - 0.85) / 0.15 : 0;
 
       height[i] = peel * 0.75 + flow * 0.25;
-      rough[i] = 0.3 + peel * 0.2 + flow * 0.08 + dust * 0.4;
+      rough[i] = 0.34 + peel * 0.12 + flow * 0.06;
     }
   }
 

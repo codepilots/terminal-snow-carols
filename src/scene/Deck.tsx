@@ -1,34 +1,26 @@
 import { useEffect, useMemo, useRef } from 'react';
-import { Canvas, useFrame, useThree } from '@react-three/fiber';
-import { Environment, RoundedBox } from '@react-three/drei';
-import {
-  Bloom,
-  ChromaticAberration,
-  EffectComposer,
-  Noise,
-  Vignette,
-} from '@react-three/postprocessing';
-import { BlendFunction } from 'postprocessing';
+import { Canvas, useFrame, useLoader, useThree } from '@react-three/fiber';
+import { ContactShadows, Environment, Lightformer, RoundedBox } from '@react-three/drei';
+import { HDRLoader } from 'three/examples/jsm/loaders/HDRLoader.js';
+import { Bloom, EffectComposer, N8AO, Noise, ToneMapping, Vignette } from '@react-three/postprocessing';
+import { BlendFunction, ToneMappingMode } from 'postprocessing';
 import * as THREE from 'three';
 import { album } from '../data/album';
-import { makeKeyTexture, makeLabelTexture, makeTapeTexture } from './labelTexture';
+import { makeBadgeTexture, makeKeyTexture, makeLabelTexture, makeTapeTexture } from './labelTexture';
+import { brushedMetalMaps, chromeRoughness, disposeMaps, mouldedPlasticMaps } from './surfaceTextures';
 import {
-  brushedMetalMaps,
-  chromeRoughness,
-  disposeMaps,
-  mouldedPlasticMaps,
-} from './surfaceTextures';
+  CAS,
+  CAS_LABEL_D,
+  CAS_LABEL_W,
+  makeHubGeometry,
+  makeShellGeometry,
+  makeTrapezoidGeometry,
+  makeWindowPaneGeometry,
+} from './cassetteShell';
 import type { TapeDeck } from '../audio/useTapeDeck';
 
 // ---- cassette geometry (1 unit = 10mm; a real cassette is 100 × 63.5 × 12) --
-const SHELL_W = 10;
-const SHELL_D = 6.35;
-const SHELL_T = 1.15;
-const WALL_T = 0.22;
-// Walls stop just short of the label planes and inside the label edges.
-// Coplanar faces z-fight, which shows up as a flickering outline.
-const WALL_H = SHELL_T - 0.05;
-const WALL_INSET = 0.03;
+const SHELL_T = CAS.T;
 const REEL_X = 2.3;
 const HUB_R = 0.62;
 const PACK_R_MAX = 1.95;
@@ -43,16 +35,19 @@ const WELL_D = 7.8;
 const WELL_DEPTH = 1.3;
 const CASSETTE_IN_Y = -0.45;
 // Out of the deck the cassette sits apart and tipped well over. Hovering flat
-// directly above the well reads as an open LID, not a separate tape.
+// directly above the well reads as an open LID, not a separate tape. It tips
+// TOWARD the camera: with a real 12 mm-thick shell, tipping it away showed
+// mostly the bottom edge and hid the label.
 const CASSETTE_OUT_X = 1.9;
 const CASSETTE_OUT_Y = 4.5;
 const CASSETTE_OUT_Z = 2.7;
-const CASSETTE_OUT_TILT = -0.62;
+const CASSETTE_OUT_TILT = 0.38;
 const CASSETTE_OUT_ROLL = 0.22;
 
 const BOX_X = DECK_W / 2 + 0.6;
 const BOX_Z = DECK_D / 2 + 0.6;
 const BOX_BOTTOM = -DECK_H - WELL_DEPTH - 0.6;
+const FLOOR_Y = -DECK_H - WELL_DEPTH - 0.22;
 
 const FIT_BOX_IN = new THREE.Box3(
   new THREE.Vector3(-BOX_X, BOX_BOTTOM, -BOX_Z),
@@ -72,13 +67,14 @@ function packRadius(fraction: number) {
 
 /** Procedural PBR maps, generated once and shared across every surface. */
 function useSurfaceMaps() {
+  const maxAniso = useThree((s) => s.gl.capabilities.getMaxAnisotropy());
   const maps = useMemo(
     () => ({
-      brushed: brushedMetalMaps(512),
+      brushed: brushedMetalMaps(1024, Math.min(16, maxAniso)),
       plastic: mouldedPlasticMaps(512),
       chrome: chromeRoughness(512),
     }),
-    []
+    [maxAniso]
   );
   useEffect(
     () => () =>
@@ -94,8 +90,6 @@ function useSurfaceMaps() {
   );
   return maps;
 }
-
-type PlasticMaps = ReturnType<typeof mouldedPlasticMaps>;
 
 /**
  * Keeps the deck in frame at any viewport aspect and re-frames as the cassette
@@ -174,27 +168,79 @@ function FitCamera({ cassetteIn }: { cassetteIn: boolean }) {
   return null;
 }
 
-/** Rotates the scene's environment map (drei's Environment takes no rotation). */
-function EnvRotation({ y }: { y: number }) {
-  const scene = useThree((s) => s.scene);
-  useEffect(() => {
-    scene.environmentRotation = new THREE.Euler(0, y, 0);
-  }, [scene, y]);
-  return null;
+const HDRI_URL = `${import.meta.env.BASE_URL}hdri/studio_small_03_1k.hdr`;
+// The studio HDRI's strobe peaks at ~3,500× middle grey (p99.9 is ~160, the
+// softboxes ~15). Unclamped, that one hot spot reflects off every glossy
+// surface at values no Bloom threshold can separate from the LEDs, and at a
+// large canvas the whole frame washes out. Clamping keeps the softboxes and
+// the photographic falloff and drops only the strobe's excess energy.
+const HDRI_CLAMP = 24;
+
+function clampedEquirect(src: THREE.DataTexture, ceiling: number): THREE.DataTexture {
+  const { data: raw, width, height } = src.image as { data: Uint16Array | Float32Array; width: number; height: number };
+  let data: Uint16Array | Float32Array;
+  if (raw instanceof Uint16Array) {
+    const max = THREE.DataUtils.toHalfFloat(ceiling);
+    // half floats of non-negative values sort the same as their bit patterns
+    data = raw.map((v, i) => (i % 4 !== 3 && v > max ? max : v));
+  } else {
+    data = raw.map((v, i) => (i % 4 !== 3 ? Math.min(v, ceiling) : v));
+  }
+  // the HDR loader always yields RGBA (half or full float)
+  const out = new THREE.DataTexture(data, width, height, THREE.RGBAFormat, src.type);
+  out.colorSpace = src.colorSpace;
+  out.minFilter = THREE.LinearFilter;
+  out.magFilter = THREE.LinearFilter;
+  out.generateMipmaps = false;
+  out.flipY = src.flipY;
+  out.mapping = THREE.EquirectangularReflectionMapping;
+  out.needsUpdate = true;
+  return out;
 }
 
-/** A slotted screw head — small, but its absence reads as "toy". */
+/** Poly Haven studio HDRI (CC0), clamped, as the scene environment. */
+function StudioEnvironment() {
+  const loaded = useLoader(HDRLoader, HDRI_URL);
+  // Clamp a COPY: the loader's texture is cached and shared, so it stays as
+  // loaded and this component owns (and disposes) the clamped one.
+  const tex = useMemo(() => clampedEquirect(loaded, HDRI_CLAMP), [loaded]);
+  useEffect(() => () => tex.dispose(), [tex]);
+  // Unrotated: with the strobe clamped, this orientation lays the studio's
+  // big softbox across the brushed top as a long, soft highlight. (Rotating it
+  // away, as the unclamped version needed, leaves the metal mirror-black.)
+  return (
+    <Environment map={tex} resolution={512} environmentIntensity={0.55}>
+      {/* a large white sweep card high behind the deck: the top plate faces
+          it, so the brushed aluminium reads silver rather than mirror-black */}
+      <Lightformer form="rect" intensity={1.6} position={[0, 10, -10]} rotation-x={Math.PI / 3} scale={[40, 14, 1]} />
+      <Lightformer form="rect" intensity={0.5} position={[-14, 5, 4]} rotation-y={Math.PI / 2} scale={[14, 8, 1]} />
+    </Environment>
+  );
+}
+
+/**
+ * A cross-head screw, sitting in a shallow counterbore. Small, but its absence
+ * (or a flat slotted disc) reads as "toy".
+ */
 function Screw({ position, r = 0.15 }: { position: [number, number, number]; r?: number }) {
   return (
     <group position={position}>
-      <mesh castShadow>
-        <cylinderGeometry args={[r, r, 0.06, 20]} />
-        <meshStandardMaterial color="#7d858f" metalness={0.9} roughness={0.48} />
+      {/* counterbore shadow ring */}
+      <mesh position={[0, -0.012, 0]}>
+        <cylinderGeometry args={[r * 1.28, r * 1.28, 0.02, 28]} />
+        <meshStandardMaterial color="#0b0d10" roughness={0.9} />
       </mesh>
-      <mesh position={[0, 0.033, 0]}>
-        <boxGeometry args={[r * 1.5, 0.02, r * 0.22]} />
-        <meshStandardMaterial color="#1c2026" metalness={0.4} roughness={0.72} />
+      {/* domed head */}
+      <mesh castShadow scale={[1, 0.38, 1]}>
+        <sphereGeometry args={[r, 28, 12, 0, Math.PI * 2, 0, Math.PI / 2]} />
+        <meshStandardMaterial color="#9aa1aa" metalness={1} roughness={0.32} />
       </mesh>
+      {[0, Math.PI / 2].map((a) => (
+        <mesh key={a} position={[0, r * 0.34, 0]} rotation={[0, a, 0]}>
+          <boxGeometry args={[r * 1.25, r * 0.16, r * 0.2]} />
+          <meshStandardMaterial color="#14171b" metalness={0.5} roughness={0.7} />
+        </mesh>
+      ))}
     </group>
   );
 }
@@ -203,32 +249,34 @@ interface ReelProps {
   x: number;
   packRef: React.MutableRefObject<THREE.Mesh | null>;
   spinRef: React.MutableRefObject<THREE.Group | null>;
+  tape: THREE.Texture;
+  hub: THREE.BufferGeometry;
 }
 
-function Reel({ x, packRef, spinRef }: ReelProps) {
-  const teeth = useMemo(() => Array.from({ length: 6 }, (_, i) => (i / 6) * Math.PI * 2), []);
-  const tape = useMemo(() => makeTapeTexture(), []);
-  useEffect(() => () => tape.dispose(), [tape]);
+/** One reel: the wound tape pack, and the white nylon hub it is wound on. */
+function Reel({ x, packRef, spinRef, tape, hub }: ReelProps) {
   return (
     <group position={[x, 0, 0]}>
-      <mesh ref={packRef} castShadow>
-        <cylinderGeometry args={[1, 1, 0.5, 64]} />
-        <meshStandardMaterial map={tape} color="#8b7d70" roughness={0.6} metalness={0.16} />
+      <mesh ref={packRef} castShadow receiveShadow>
+        <cylinderGeometry args={[1, 1, 0.38, 96, 1]} />
+        {/* oxide-coated tape: dark brown, faintly glossy on the wound face */}
+        <meshPhysicalMaterial
+          map={tape}
+          color="#5a4a3e"
+          roughness={0.5}
+          metalness={0.05}
+          clearcoat={0.15}
+          clearcoatRoughness={0.5}
+        />
       </mesh>
       <group ref={spinRef}>
-        <mesh position={[0, 0.06, 0]} castShadow>
-          <cylinderGeometry args={[HUB_R, HUB_R, 0.7, 32]} />
-          <meshStandardMaterial color="#f2ece0" roughness={0.28} metalness={0.08} />
+        <mesh geometry={hub} castShadow receiveShadow>
+          <meshPhysicalMaterial color="#f1ede4" roughness={0.38} metalness={0} sheen={0.3} sheenRoughness={0.6} />
         </mesh>
-        {teeth.map((a, i) => (
-          <mesh key={i} position={[Math.cos(a) * 0.38, 0.26, Math.sin(a) * 0.38]} rotation={[0, -a, 0]}>
-            <boxGeometry args={[0.26, 0.1, 0.11]} />
-            <meshStandardMaterial color="#dad1be" roughness={0.4} />
-          </mesh>
-        ))}
-        <mesh position={[0, 0.3, 0]}>
-          <cylinderGeometry args={[0.17, 0.17, 0.09, 24]} />
-          <meshStandardMaterial color="#8f8677" roughness={0.42} metalness={0.42} />
+        {/* the flange the tape is wound against */}
+        <mesh position={[0, -0.22, 0]}>
+          <cylinderGeometry args={[HUB_R + 0.04, HUB_R + 0.04, 0.03, 48]} />
+          <meshStandardMaterial color="#d9d4c9" roughness={0.5} />
         </mesh>
       </group>
     </group>
@@ -251,14 +299,29 @@ function Cassette({
   const spinA = useRef<THREE.Group>(null);
   const spinB = useRef<THREE.Group>(null);
 
-  const labelA = useMemo(() => makeLabelTexture(album.sides[0]), []);
-  const labelB = useMemo(() => makeLabelTexture(album.sides[1]), []);
+  const res = useMemo(
+    () => ({
+      labelA: makeLabelTexture(album.sides[0]),
+      labelB: makeLabelTexture(album.sides[1]),
+      tape: makeTapeTexture(),
+      shell: makeShellGeometry(),
+      pane: makeWindowPaneGeometry(),
+      trap: makeTrapezoidGeometry(),
+      hub: makeHubGeometry(HUB_R, 0.42, 0.56),
+    }),
+    []
+  );
   useEffect(
     () => () => {
-      labelA.dispose();
-      labelB.dispose();
+      res.labelA.dispose();
+      res.labelB.dispose();
+      res.tape.dispose();
+      res.shell.dispose();
+      res.pane.dispose();
+      res.trap.dispose();
+      res.hub.dispose();
     },
-    [labelA, labelB]
+    [res]
   );
 
   const leftIsSupply = sideIndex === 0;
@@ -279,83 +342,99 @@ function Cassette({
     }
   });
 
-  const shell = (
-    // Plain, opaque, no micro-maps. At cassette scale the normal/roughness maps
-    // land at roughly one texel per screen pixel on the thin side walls, so
-    // they alias into speckle instead of reading as surface texture. The window
-    // in the label is what shows the mechanism, not shell transparency.
-    <meshStandardMaterial color="#4a515c" roughness={0.52} metalness={0.16} envMapIntensity={1.0} />
-  );
-
-  const wall = (pos: [number, number, number], size: [number, number, number]) => (
-    <mesh position={pos} castShadow receiveShadow>
-      <boxGeometry args={size} />
-      {shell}
-    </mesh>
-  );
+  const labelY = SHELL_T / 2 + 0.006;
+  const labelCx = (CAS.label.x0 + CAS.label.x1) / 2;
+  const labelCz = (CAS.label.z0 + CAS.label.z1) / 2;
+  const paneInset = 0.05;
 
   return (
-    <group rotation={[flipped ? Math.PI : 0, 0, 0]}>
-      {wall([0, 0, -SHELL_D / 2 + WALL_T / 2 + WALL_INSET], [SHELL_W - WALL_INSET * 2, WALL_H, WALL_T])}
-      {/* head opening: the front wall is SPLIT so the opening is a real gap in
-          the shell rather than a box intersecting the wall, which z-fights */}
-      {[
-        [-(2.8 + (SHELL_W - 2.8) / 2), (SHELL_W - 2.8) / 2],
-        [2.8 + (SHELL_W - 2.8) / 2, (SHELL_W - 2.8) / 2],
-      ].map(([cx, w]) => (
-        <mesh key={cx} position={[cx, 0, SHELL_D / 2 - WALL_T / 2 - WALL_INSET]} castShadow receiveShadow>
-          <boxGeometry args={[w, WALL_H, WALL_T]} />
-          {shell}
-        </mesh>
-      ))}
-      <mesh position={[0, -0.18, SHELL_D / 2 - WALL_T - 0.06]}>
-        <boxGeometry args={[5.6, 0.44, 0.2]} />
-        <meshStandardMaterial color="#0d1014" roughness={0.88} metalness={0.05} />
+    // Turned over about the front-to-back axis, the way a hand flips a tape:
+    // the head edge stays at the front and the reels swap sides, so the tape
+    // still runs left to right past the heads on both sides.
+    <group rotation={[0, 0, flipped ? Math.PI : 0]}>
+      {/* the shell: one bevelled solid, smoked-black polystyrene */}
+      <mesh geometry={res.shell} castShadow receiveShadow>
+        <meshPhysicalMaterial
+          color="#141619"
+          roughness={0.4}
+          metalness={0}
+          clearcoat={0.35}
+          clearcoatRoughness={0.25}
+          envMapIntensity={0.9}
+        />
       </mesh>
-      {wall([-SHELL_W / 2 + WALL_T / 2 + WALL_INSET, 0, 0], [WALL_T, WALL_H, SHELL_D - WALL_INSET * 2])}
-      {wall([SHELL_W / 2 - WALL_T / 2 - WALL_INSET, 0, 0], [WALL_T, WALL_H, SHELL_D - WALL_INSET * 2])}
 
-      <Reel x={-REEL_X} packRef={packA} spinRef={spinA} />
-      <Reel x={REEL_X} packRef={packB} spinRef={spinB} />
-
-      {/* tape path along the front, over fixed guides */}
-      <mesh position={[0, -0.02, 2.04]} castShadow>
-        <boxGeometry args={[8.6, 0.09, 0.16]} />
-        <meshStandardMaterial color="#6a5a4c" roughness={0.4} metalness={0.16} />
-      </mesh>
-      {[-4.3, 4.3].map((x) => (
-        <mesh key={x} position={[x, 0, 2.04]} rotation={[Math.PI / 2, 0, 0]}>
-          <cylinderGeometry args={[0.16, 0.16, 0.34, 20]} />
-          <meshStandardMaterial color="#c3bbaa" roughness={0.33} metalness={0.48} />
-        </mesh>
-      ))}
-
-      {/* write-protect tabs, set inboard so they do not intersect the wall */}
-      {[-3.3, 3.3].map((x) => (
-        <mesh key={x} position={[x, 0.22, -SHELL_D / 2 + WALL_T + 0.16]}>
-          <boxGeometry args={[0.62, 0.32, 0.22]} />
-          <meshStandardMaterial color="#616873" roughness={0.62} metalness={0.15} />
+      {/* window glazing, top and bottom: almost clear, but it carries the
+          studio reflections, which is what tells the eye "there's plastic here" */}
+      {[1, -1].map((s) => (
+        <mesh
+          key={s}
+          geometry={res.pane}
+          position={[0, s * (SHELL_T / 2 - paneInset), 0]}
+          rotation={[s > 0 ? 0 : Math.PI, 0, 0]}
+          renderOrder={2}
+        >
+          <meshPhysicalMaterial
+            color="#e8eef2"
+            transparent
+            opacity={0.1}
+            roughness={0.04}
+            metalness={0}
+            clearcoat={1}
+            clearcoatRoughness={0.03}
+            depthWrite={false}
+            envMapIntensity={1.4}
+          />
         </mesh>
       ))}
 
-      {(
-        [
-          [-4.35, -2.55],
-          [4.35, -2.55],
-          [-4.35, 2.55],
-          [4.35, 2.55],
-        ] as [number, number][]
-      ).map(([x, z]) => (
-        <Screw key={`${x},${z}`} position={[x, SHELL_T / 2 + 0.004, z]} r={0.11} />
+      <Reel x={-REEL_X} packRef={packA} spinRef={spinA} tape={res.tape} hub={res.hub} />
+      <Reel x={REEL_X} packRef={packB} spinRef={spinB} tape={res.tape} hub={res.hub} />
+
+      {/* tape run across the front, standing on edge between the guides */}
+      <mesh position={[0, 0, 1.9]}>
+        <boxGeometry args={[8.4, 0.38, 0.012]} />
+        <meshStandardMaterial color="#3b2a20" roughness={0.35} metalness={0.1} />
+      </mesh>
+      {[-4.05, 4.05].map((x) => (
+        <mesh key={x} position={[x, 0, 1.95]}>
+          <cylinderGeometry args={[0.13, 0.13, 0.62, 24]} />
+          <meshStandardMaterial color="#e6e1d6" roughness={0.3} />
+        </mesh>
       ))}
 
-      <mesh position={[0, SHELL_T / 2, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-        <planeGeometry args={[SHELL_W, SHELL_D]} />
-        <meshStandardMaterial map={labelA} alphaTest={0.5} roughness={0.7} />
+      {/* each face: front trapezoid, capstan holes, screws. The underside copy
+          is the same group rolled over about the front-to-back axis. */}
+      {[0, Math.PI].map((rz) => (
+        <group key={rz} rotation={[0, 0, rz]}>
+          <mesh geometry={res.trap} position={[0, SHELL_T / 2 - 0.004, 0]} castShadow receiveShadow>
+            <meshPhysicalMaterial color="#202328" roughness={0.42} clearcoat={0.4} clearcoatRoughness={0.3} />
+          </mesh>
+          {[-2.1, 2.1].map((x) => (
+            <mesh key={x} position={[x, SHELL_T / 2 + CAS.trap.h + 0.003, 2.9]} rotation={[-Math.PI / 2, 0, 0]}>
+              <circleGeometry args={[0.1, 20]} />
+              <meshBasicMaterial color="#050607" />
+            </mesh>
+          ))}
+          {[...CAS.backScrews, ...CAS.frontScrews].map(([x, z]) => (
+            <Screw
+              key={`${x},${z}`}
+              position={[x, SHELL_T / 2 + (Math.abs(x) < 0.01 ? CAS.trap.h : 0) + 0.004, z]}
+              r={CAS.screwR}
+            />
+          ))}
+        </group>
+      ))}
+
+      {/* labels. Side B's sits on the underside, turned so that once the
+          cassette is rolled over it reads the right way up. */}
+      <mesh position={[labelCx, labelY, labelCz]} rotation={[-Math.PI / 2, 0, 0]}>
+        <planeGeometry args={[CAS_LABEL_W, CAS_LABEL_D]} />
+        <meshStandardMaterial map={res.labelA} alphaTest={0.5} roughness={0.78} envMapIntensity={0.7} />
       </mesh>
-      <mesh position={[0, -SHELL_T / 2, 0]} rotation={[Math.PI / 2, 0, 0]}>
-        <planeGeometry args={[SHELL_W, SHELL_D]} />
-        <meshStandardMaterial map={labelB} alphaTest={0.5} roughness={0.7} />
+      <mesh position={[labelCx, -labelY, labelCz]} rotation={[Math.PI / 2, 0, Math.PI]}>
+        <planeGeometry args={[CAS_LABEL_W, CAS_LABEL_D]} />
+        <meshStandardMaterial map={res.labelB} alphaTest={0.5} roughness={0.78} envMapIntensity={0.7} />
       </mesh>
     </group>
   );
@@ -367,19 +446,19 @@ function TransportKey({
   active,
   accent,
   onPress,
-  plastic,
+  brushed,
 }: {
   x: number;
   label: string;
   active: boolean;
   accent?: boolean;
   onPress: () => void;
-  plastic: PlasticMaps;
+  brushed: ReturnType<typeof brushedMetalMaps>;
 }) {
   const ref = useRef<THREE.Group>(null);
   const tex = useMemo(() => makeKeyTexture(label), [label]);
-  const normalScale = useMemo(() => new THREE.Vector2(0.1, 0.1), []);
   useEffect(() => () => tex.dispose(), [tex]);
+  const ledOn = useMemo(() => new THREE.Color('#8dffb4').multiplyScalar(5), []);
 
   useFrame((_, dt) => {
     if (!ref.current) return;
@@ -402,106 +481,160 @@ function TransportKey({
           document.body.style.cursor = 'auto';
         }}
       >
-        <RoundedBox args={[1.7, 0.5, 1.7]} radius={0.07} smoothness={5} castShadow>
-          <meshStandardMaterial
-            color={accent ? '#dde4ec' : '#aab3be'}
-            roughnessMap={plastic.roughnessMap}
-            normalMap={plastic.normalMap}
-            normalScale={normalScale}
-            roughness={1}
-            metalness={0.3}
-            emissive={active ? '#8dffb4' : '#000000'}
-            emissiveIntensity={active ? 0.18 : 0}
-            envMapIntensity={1.2}
+        {/* satin-aluminium cap on a black plastic stem */}
+        <RoundedBox args={[1.7, 0.42, 1.7]} radius={0.1} smoothness={6} castShadow receiveShadow>
+          <meshPhysicalMaterial
+            color={accent ? '#d4d9de' : '#bcc2c8'}
+            map={brushed.map}
+            roughnessMap={brushed.roughnessMap}
+            roughness={1.6}
+            metalness={0.65}
+            envMapIntensity={1.0}
           />
         </RoundedBox>
-        {/* the key's function, on its face */}
-        <mesh position={[0, 0.256, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <planeGeometry args={[1.5, 1.5]} />
-          <meshBasicMaterial map={tex} transparent depthWrite={false} />
+        <mesh position={[0, -0.26, 0]}>
+          <boxGeometry args={[1.5, 0.2, 1.5]} />
+          <meshStandardMaterial color="#111418" roughness={0.7} />
         </mesh>
-        {/* active indicator bar at the base of the key */}
+        {/* the key's function, printed on its face */}
+        <mesh position={[0, 0.213, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+          <planeGeometry args={[1.5, 1.5]} />
+          <meshStandardMaterial map={tex} transparent depthWrite={false} roughness={0.6} />
+        </mesh>
+        {/* status LED at the base of the key */}
         <mesh position={[0, 0.02, 0.98]} rotation={[-Math.PI / 2, 0, 0]}>
-          <planeGeometry args={[1.2, 0.12]} />
-          <meshBasicMaterial color={active ? '#8dffb4' : '#3a4048'} />
+          <planeGeometry args={[1.0, 0.1]} />
+          <meshBasicMaterial color={active ? ledOn : '#20262c'} toneMapped={false} />
         </mesh>
       </group>
-      {/* recessed collar the key sits in — without it the keys read as
-          stickers on a flat surface */}
+      {/* recessed collar the key sits in */}
       <mesh position={[0, -0.3, 0]} receiveShadow>
-        <boxGeometry args={[1.88, 0.16, 1.88]} />
-        <meshStandardMaterial color="#171c22" roughness={0.85} metalness={0.2} />
+        <boxGeometry args={[1.9, 0.16, 1.9]} />
+        <meshStandardMaterial color="#0d1013" roughness={0.85} metalness={0.2} />
       </mesh>
     </group>
   );
 }
 
+/** A smoked acrylic display window: dark, glossy, mostly reflections. */
+function SmokedGlass({ w, d }: { w: number; d: number }) {
+  return (
+    <mesh position={[0, 0.05, 0]} rotation={[-Math.PI / 2, 0, 0]} renderOrder={3}>
+      <planeGeometry args={[w, d]} />
+      <meshPhysicalMaterial
+        color="#0a0d10"
+        transparent
+        opacity={0.28}
+        roughness={0.05}
+        clearcoat={1}
+        clearcoatRoughness={0.02}
+        depthWrite={false}
+        envMapIntensity={1.6}
+      />
+    </mesh>
+  );
+}
+
+/** Fluorescent-display tape counter behind a smoked window. */
 function Counter({ elapsedRef }: { elapsedRef: React.MutableRefObject<number> }) {
   const { texture, canvas, ctx } = useMemo(() => {
     const c = document.createElement('canvas');
-    c.width = 512;
-    c.height = 128;
+    c.width = 1024;
+    c.height = 256;
     const context = c.getContext('2d')!;
     const t = new THREE.CanvasTexture(c);
     t.colorSpace = THREE.SRGBColorSpace;
+    t.anisotropy = 8;
     return { texture: t, canvas: c, ctx: context };
   }, []);
+  useEffect(() => () => texture.dispose(), [texture]);
+  const glow = useMemo(() => new THREE.Color(3.4, 3.4, 3.4), []);
 
   const last = useRef(-1);
   useFrame(() => {
     const secs = Math.floor(elapsedRef.current);
     if (secs === last.current) return;
     last.current = secs;
-    ctx.fillStyle = '#14181e';
+    ctx.fillStyle = '#07090c';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     const text = `${String(Math.floor(secs / 60)).padStart(2, '0')}${String(secs % 60).padStart(2, '0')}`;
-    ctx.font = '700 88px ui-monospace, Menlo, monospace';
+    ctx.font = '700 176px ui-monospace, "DejaVu Sans Mono", Menlo, monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     for (let i = 0; i < 4; i++) {
-      const x = 64 + i * 128;
-      ctx.fillStyle = '#0a0d11';
-      ctx.fillRect(x - 58, 12, 116, 104);
-      ctx.fillStyle = '#dfe6ee';
-      ctx.fillText(text[i], x, 68);
+      const x = 128 + i * 256;
+      // unlit segments ghost behind the lit digit, as on a real display
+      ctx.fillStyle = 'rgba(141,255,180,0.07)';
+      ctx.fillText('8', x, 136);
+      ctx.fillStyle = '#b8ffd2';
+      ctx.shadowColor = 'rgba(141,255,180,0.8)';
+      ctx.shadowBlur = 18;
+      ctx.fillText(text[i], x, 136);
+      ctx.shadowBlur = 0;
     }
     texture.needsUpdate = true;
   });
 
   return (
-    <mesh position={[0, 0.02, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-      <planeGeometry args={[4.4, 1.1]} />
-      <meshBasicMaterial map={texture} />
-    </mesh>
+    <group>
+      <mesh position={[0, 0.02, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+        <planeGeometry args={[4.4, 1.1]} />
+        <meshBasicMaterial map={texture} toneMapped={false} color={glow} />
+      </mesh>
+      <SmokedGlass w={4.6} d={1.3} />
+    </group>
   );
 }
 
 function VuMeters({ playing }: { playing: boolean }) {
   const bars = useRef<THREE.Group>(null);
+  const segs = 8;
+  const colours = useMemo(
+    () =>
+      Array.from({ length: segs }, (_, i) =>
+        new THREE.Color(i > 5 ? '#ffb24d' : '#7dffad').multiplyScalar(4.5)
+      ),
+    []
+  );
   useFrame((state) => {
     if (!bars.current) return;
     const t = state.clock.elapsedTime;
-    const level = playing ? 0.35 + 0.55 * Math.abs(Math.sin(t * 2.1) * Math.sin(t * 5.3)) : 0.05;
+    const level = playing ? 0.35 + 0.6 * Math.abs(Math.sin(t * 2.1) * Math.sin(t * 5.3)) : 0;
+    // LED ladder: segments are lit or dark, not stretched bars
     bars.current.children.forEach((child, i) => {
-      const jitter = playing ? 0.85 + 0.3 * Math.abs(Math.sin(t * 7 + i)) : 1;
-      child.scale.y = Math.max(0.02, level * jitter);
+      const lit = (i + 0.5) / segs < level * (0.9 + 0.2 * Math.abs(Math.sin(t * 7 + i)));
+      const m = (child as THREE.Mesh).material as THREE.MeshBasicMaterial;
+      m.color.copy(colours[i]).multiplyScalar(lit ? 1 : 0.07);
     });
   });
   return (
     <group position={[0, 0.02, 0]}>
       <mesh rotation={[-Math.PI / 2, 0, 0]}>
         <planeGeometry args={[4.6, 1.5]} />
-        <meshBasicMaterial color="#0d1117" />
+        <meshBasicMaterial color="#07090c" />
       </mesh>
       <group ref={bars} position={[0, 0.012, 0]}>
-        {[-1.6, -1.1, -0.6, -0.1, 0.4, 0.9, 1.4, 1.9].map((x, i) => (
-          <mesh key={i} position={[x, 0, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-            <planeGeometry args={[0.22, 1.2]} />
-            <meshBasicMaterial color={i > 5 ? '#ffc36b' : '#8dffb4'} />
+        {Array.from({ length: segs }, (_, i) => (
+          <mesh key={i} position={[-1.75 + i * 0.5, 0, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+            <planeGeometry args={[0.34, 0.9]} />
+            <meshBasicMaterial color={colours[i]} toneMapped={false} />
           </mesh>
         ))}
       </group>
+      <SmokedGlass w={4.6} d={1.5} />
     </group>
+  );
+}
+
+/** Printed brand line on the top plate. */
+function Badge() {
+  const tex = useMemo(() => makeBadgeTexture(), []);
+  useEffect(() => () => tex.dispose(), [tex]);
+  return (
+    <mesh rotation={[-Math.PI / 2, 0, 0]}>
+      <planeGeometry args={[8, 1]} />
+      <meshStandardMaterial map={tex} transparent depthWrite={false} roughness={0.5} />
+    </mesh>
   );
 }
 
@@ -517,7 +650,6 @@ function Scene({ deck, cassetteIn, flipped, onTransport, elapsedRef }: DeckProps
   const cassette = useRef<THREE.Group>(null);
   const playing = deck.status === 'playing';
   const maps = useSurfaceMaps();
-  const plasticNormal = useMemo(() => new THREE.Vector2(0.08, 0.08), []);
 
   useFrame((state, dt) => {
     if (!cassette.current) return;
@@ -539,36 +671,48 @@ function Scene({ deck, cassetteIn, flipped, onTransport, elapsedRef }: DeckProps
   const sideWall = (DECK_W - WELL_W) / 2;
   const frontWall = (DECK_D - WELL_D) / 2;
 
+  // Brushed aluminium, shared by the top-plate pieces.
+  const alu = (
+    <meshPhysicalMaterial
+      map={maps.brushed.map}
+      roughnessMap={maps.brushed.roughnessMap}
+      color="#a7adb4"
+      roughness={0.9}
+      metalness={1}
+      // Brushed metal reads through ANISOTROPIC reflection: the softbox
+      // highlight stretches across the grain into a long streak.
+      anisotropy={0.45}
+      anisotropyRotation={0}
+      envMapIntensity={1.0}
+    />
+  );
+
   return (
     <>
-      {/* A real product-photography HDRI (Poly Haven, CC0) does the heavy
-          lifting. Rotated so its very hot strobe sits behind the camera rather
-          than reflecting straight into the lens as a blown-out blob. */}
-      <Environment files={`${import.meta.env.BASE_URL}hdri/studio_small_03_1k.hdr`} />
-      <EnvRotation y={2.35} />
+      {/* Poly Haven studio HDRI (CC0) for ambient light and reflections, plus
+          virtual softboxes baked into the same environment map. Product
+          photographers light metal with large sources; their reflections are
+          most of what reads as "real" on aluminium and glossy plastic. */}
+      <StudioEnvironment />
 
-      <ambientLight intensity={0.12} />
+      {/* key light: one hard-ish source for crisp shadows under the keys */}
       <directionalLight
         position={[7, 15, 9]}
-        intensity={1.7}
+        intensity={1.1}
         castShadow
         shadow-mapSize={[2048, 2048]}
-        shadow-bias={-0.0006}
-        shadow-normalBias={0.02}
+        shadow-bias={-0.0004}
+        shadow-normalBias={0.03}
       >
-        <orthographicCamera attach="shadow-camera" args={[-18, 18, 18, -18, 1, 46]} />
+        <orthographicCamera attach="shadow-camera" args={[-16, 16, 16, -16, 1, 46]} />
       </directionalLight>
-      <spotLight
-        position={[-9, 11, 7]}
-        angle={0.75}
-        penumbra={1}
-        intensity={45}
-        castShadow
-        shadow-mapSize={[1024, 1024]}
-      />
-      <pointLight position={[0, 5.5, 4.5]} intensity={11} color="#8dffb4" distance={20} decay={2} />
+      <pointLight position={[0, 4.5, 3.5]} intensity={2.5} color="#8dffb4" distance={14} decay={2} />
 
-      {/* deck body: brushed aluminium */}
+      {/* the surface the deck stands on: a soft contact shadow only, so it is
+          grounded without painting a floor over the page */}
+      <ContactShadows position={[0, FLOOR_Y, 0]} scale={[34, 24]} resolution={1024} blur={2.6} far={4} opacity={0.75} />
+
+      {/* deck body: black-anodised sides */}
       <RoundedBox
         args={[DECK_W, DECK_H, DECK_D]}
         radius={0.34}
@@ -580,18 +724,17 @@ function Scene({ deck, cassetteIn, flipped, onTransport, elapsedRef }: DeckProps
         <meshPhysicalMaterial
           map={maps.brushed.map}
           roughnessMap={maps.brushed.roughnessMap}
-          color="#5b6472"
-          roughness={0.85}
-          metalness={0.95}
-          // Real brushed metal reads through ANISOTROPIC reflection, not a bumpy
-          // normal map. A per-texel normal here just speckles into visible grain.
-          anisotropy={0.78}
-          anisotropyRotation={0}
-          envMapIntensity={1.25}
+          color="#2a2e34"
+          roughness={0.9}
+          metalness={0.9}
+          anisotropy={0.7}
+          clearcoat={0.15}
+          clearcoatRoughness={0.4}
+          envMapIntensity={1.1}
         />
       </RoundedBox>
 
-      {/* well walls: moulded dark plastic */}
+      {/* top plate around the well: brushed aluminium */}
       {[
         { pos: [-(DECK_W + WELL_W) / 4, -WELL_DEPTH / 2, 0], size: [sideWall, WELL_DEPTH, DECK_D] },
         { pos: [(DECK_W + WELL_W) / 4, -WELL_DEPTH / 2, 0], size: [sideWall, WELL_DEPTH, DECK_D] },
@@ -601,34 +744,38 @@ function Scene({ deck, cassetteIn, flipped, onTransport, elapsedRef }: DeckProps
         <RoundedBox
           key={i}
           args={w.size as [number, number, number]}
-          radius={0.07}
+          radius={0.06}
           smoothness={4}
           position={w.pos as [number, number, number]}
           receiveShadow
           castShadow
         >
-          <meshStandardMaterial
-            roughnessMap={maps.plastic.roughnessMap}
-            normalMap={maps.plastic.normalMap}
-            normalScale={plasticNormal}
-            color="#353d49"
-            roughness={1}
-            metalness={0.34}
-            envMapIntensity={0.9}
-          />
+          {alu}
         </RoundedBox>
       ))}
 
-      {/* well floor, with a faint green wash from the lamp */}
+      {/* cassette well floor: black moulded plastic */}
       <mesh position={[0, -WELL_DEPTH + 0.015, 0]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
         <planeGeometry args={[WELL_W, WELL_D]} />
         <meshStandardMaterial
-          color="#161c23"
-          roughness={0.5}
-          metalness={0.32}
-          emissive="#1d5c3c"
-          emissiveIntensity={0.2}
+          color="#111418"
+          roughnessMap={maps.plastic.roughnessMap}
+          roughness={1}
+          metalness={0.1}
+          emissive="#0f3a26"
+          emissiveIntensity={0.12}
         />
+      </mesh>
+      {/* the two spindles and the head block the cassette seats onto */}
+      {[-REEL_X, REEL_X].map((x) => (
+        <mesh key={x} position={[x, -WELL_DEPTH + 0.3, 0]} castShadow>
+          <cylinderGeometry args={[0.3, 0.34, 0.55, 24]} />
+          <meshStandardMaterial color="#cfd4da" metalness={1} roughness={0.25} />
+        </mesh>
+      ))}
+      <mesh position={[0, -WELL_DEPTH + 0.35, WELL_D / 2 - 0.55]} castShadow>
+        <boxGeometry args={[1.3, 0.7, 0.5]} />
+        <meshStandardMaterial color="#d9dde2" metalness={1} roughness={0.18} />
       </mesh>
 
       {/* chrome rim: a frame, never a slab across the opening */}
@@ -638,24 +785,16 @@ function Scene({ deck, cassetteIn, flipped, onTransport, elapsedRef }: DeckProps
         { pos: [-(WELL_W / 2 + 0.17), 0.02, 0], size: [0.34, 0.08, WELL_D] },
         { pos: [WELL_W / 2 + 0.17, 0.02, 0], size: [0.34, 0.08, WELL_D] },
       ].map((b, i) => (
-        <mesh key={i} position={b.pos as [number, number, number]} castShadow>
-          <boxGeometry args={b.size as [number, number, number]} />
-          <meshStandardMaterial
-            color="#eff4f9"
-            roughnessMap={maps.chrome}
-            roughness={1}
-            metalness={1}
-            envMapIntensity={1.8}
-          />
-        </mesh>
-      ))}
-
-      {/* top-plate seams */}
-      {[-7.2, 7.2].map((x) => (
-        <mesh key={x} position={[x, 0.012, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <planeGeometry args={[0.05, DECK_D - 1.4]} />
-          <meshStandardMaterial color="#161b21" roughness={0.9} />
-        </mesh>
+        <RoundedBox
+          key={i}
+          args={b.size as [number, number, number]}
+          radius={0.03}
+          smoothness={3}
+          position={b.pos as [number, number, number]}
+          castShadow
+        >
+          <meshStandardMaterial color="#dfe4e9" roughnessMap={maps.chrome} roughness={1.4} metalness={1} envMapIntensity={1.1} />
+        </RoundedBox>
       ))}
 
       {/* top-plate screws */}
@@ -667,8 +806,15 @@ function Scene({ deck, cassetteIn, flipped, onTransport, elapsedRef }: DeckProps
           [9.1, 5.7],
         ] as [number, number][]
       ).map(([x, z]) => (
-        <Screw key={`${x},${z}`} position={[x, 0.02, z]} r={0.17} />
+        <Screw key={`${x},${z}`} position={[x, 0.01, z]} r={0.17} />
       ))}
+
+      {/* brand line, along the right of the well */}
+      <group position={[7.4, 0.012, -0.4]} scale={0.6}>
+        <group rotation={[0, Math.PI / 2, 0]}>
+          <Badge />
+        </group>
+      </group>
 
       {/* rear connector panel */}
       <group position={[0, -DECK_H / 2 - WELL_DEPTH + 0.66, -DECK_D / 2 - 0.02]}>
@@ -728,7 +874,7 @@ function Scene({ deck, cassetteIn, flipped, onTransport, elapsedRef }: DeckProps
             active={k.active}
             accent={k.accent}
             onPress={k.onPress}
-            plastic={maps.plastic}
+            brushed={maps.brushed}
           />
         ))}
       </group>
@@ -745,32 +891,38 @@ function Scene({ deck, cassetteIn, flipped, onTransport, elapsedRef }: DeckProps
   );
 }
 
+/**
+ * Post chain. The EffectComposer renders the scene with tone mapping OFF and
+ * expects a ToneMapping effect in the chain; without one the HDR frame is
+ * clipped straight to 8-bit, so every highlight (and Bloom's threshold) blows
+ * out. That was the big white flare over the well at a 1080p canvas.
+ */
+function Post() {
+  const small = useThree((s) => Math.min(s.size.width, s.size.height) < 520);
+  return (
+    <EffectComposer multisampling={small ? 0 : 4}>
+      <N8AO aoRadius={0.9} distanceFalloff={0.6} intensity={2.4} quality={small ? 'performance' : 'high'} halfRes={small} denoiseSamples={8} denoiseRadius={10} />
+      {/* threshold sits above anything the lit surfaces reach, so only the
+          LEDs and the counter (toneMapped=false, driven well past 1.0) glow */}
+      <Bloom intensity={0.45} luminanceThreshold={2.6} luminanceSmoothing={0.3} mipmapBlur />
+      <ToneMapping mode={ToneMappingMode.ACES_FILMIC} />
+      <Vignette eskil={false} offset={0.35} darkness={0.45} />
+      <Noise premultiply blendFunction={BlendFunction.SOFT_LIGHT} opacity={0.035} />
+    </EffectComposer>
+  );
+}
+
 export default function Deck(props: DeckProps) {
   return (
     <Canvas
       shadows={{ type: THREE.PCFSoftShadowMap }}
       dpr={[1, 2]}
-      gl={{
-        antialias: true,
-        alpha: true,
-        toneMapping: THREE.ACESFilmicToneMapping,
-        toneMappingExposure: 0.86,
-      }}
+      gl={{ antialias: false, alpha: true }}
       camera={{ fov: 34, position: [0, 16, 14] }}
     >
       <FitCamera cassetteIn={props.cassetteIn} />
       <Scene {...props} />
-      <EffectComposer multisampling={0}>
-        <Bloom intensity={0.22} luminanceThreshold={0.9} luminanceSmoothing={0.2} mipmapBlur />
-        <ChromaticAberration
-          blendFunction={BlendFunction.NORMAL}
-          offset={new THREE.Vector2(0.0005, 0.0006)}
-          radialModulation={false}
-          modulationOffset={0}
-        />
-        <Vignette eskil={false} offset={0.3} darkness={0.66} />
-        <Noise premultiply blendFunction={BlendFunction.OVERLAY} opacity={0.018} />
-      </EffectComposer>
+      <Post />
     </Canvas>
   );
 }
