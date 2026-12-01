@@ -87,4 +87,9 @@ locally; artwork by OpenAI GPT Image 2. See the
 [album notes](https://github.com/codepilots/omarchy-terminal-snow/releases/tag/album-1) for the
 full account.
 
+The deck's studio lighting uses the **studio_small_03** HDRI from
+[Poly Haven](https://polyhaven.com/a/studio_small_03), which is CC0. Surface detail (brushed
+aluminium, moulded plastic, chrome, dust) is generated procedurally at load in
+`src/scene/surfaceTextures.ts` — no texture downloads.
+
 This player is MIT licensed too.

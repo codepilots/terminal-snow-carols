@@ -1,9 +1,23 @@
 import { useEffect, useMemo, useRef } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
-import { Environment, Lightformer, RoundedBox } from '@react-three/drei';
+import { Environment, RoundedBox } from '@react-three/drei';
+import {
+  Bloom,
+  ChromaticAberration,
+  EffectComposer,
+  Noise,
+  Vignette,
+} from '@react-three/postprocessing';
+import { BlendFunction } from 'postprocessing';
 import * as THREE from 'three';
 import { album } from '../data/album';
 import { makeKeyTexture, makeLabelTexture, makeTapeTexture } from './labelTexture';
+import {
+  brushedMetalMaps,
+  chromeRoughness,
+  disposeMaps,
+  mouldedPlasticMaps,
+} from './surfaceTextures';
 import type { TapeDeck } from '../audio/useTapeDeck';
 
 // ---- cassette geometry (1 unit = 10mm; a real cassette is 100 × 63.5 × 12) --
@@ -11,8 +25,8 @@ const SHELL_W = 10;
 const SHELL_D = 6.35;
 const SHELL_T = 1.15;
 const WALL_T = 0.22;
-// The walls stop just short of the label planes and just inside the label
-// edges. Coplanar faces z-fight, which shows up as a flickering outline.
+// Walls stop just short of the label planes and inside the label edges.
+// Coplanar faces z-fight, which shows up as a flickering outline.
 const WALL_H = SHELL_T - 0.05;
 const WALL_INSET = 0.03;
 const REEL_X = 2.3;
@@ -28,9 +42,8 @@ const WELL_W = 11.4;
 const WELL_D = 7.8;
 const WELL_DEPTH = 1.3;
 const CASSETTE_IN_Y = -0.45;
-// Out of the deck the cassette is offset to the right and tipped well over.
-// Hovering flat directly above the well reads as an open LID, not a separate
-// tape — it needs to sit apart from the deck and at an obvious angle.
+// Out of the deck the cassette sits apart and tipped well over. Hovering flat
+// directly above the well reads as an open LID, not a separate tape.
 const CASSETTE_OUT_X = 1.9;
 const CASSETTE_OUT_Y = 4.5;
 const CASSETTE_OUT_Z = 2.7;
@@ -39,14 +52,12 @@ const CASSETTE_OUT_ROLL = 0.22;
 
 const BOX_X = DECK_W / 2 + 0.6;
 const BOX_Z = DECK_D / 2 + 0.6;
-const BOX_BOTTOM = -DECK_H - WELL_DEPTH - 0.4;
+const BOX_BOTTOM = -DECK_H - WELL_DEPTH - 0.6;
 
-/** What the camera keeps in frame with the tape loaded... */
 const FIT_BOX_IN = new THREE.Box3(
   new THREE.Vector3(-BOX_X, BOX_BOTTOM, -BOX_Z),
   new THREE.Vector3(BOX_X, 0.6, BOX_Z)
 );
-/** ...and with the cassette floating above the deck, which needs more room. */
 const FIT_BOX_OUT = new THREE.Box3(
   new THREE.Vector3(-BOX_X, BOX_BOTTOM, -BOX_Z),
   new THREE.Vector3(BOX_X, CASSETTE_OUT_Y + 1.6, BOX_Z)
@@ -54,24 +65,52 @@ const FIT_BOX_OUT = new THREE.Box3(
 
 const pluck = (p: number) => Math.max(0, Math.min(1, p));
 
-/** Tape pack radius for a given wound fraction — area is conserved. */
 function packRadius(fraction: number) {
   const f = pluck(fraction);
   return Math.sqrt(HUB_R * HUB_R + f * (PACK_R_MAX * PACK_R_MAX - HUB_R * HUB_R));
 }
 
+/** Procedural PBR maps, generated once and shared across every surface. */
+function useSurfaceMaps() {
+  const maps = useMemo(
+    () => ({
+      brushed: brushedMetalMaps(512),
+      plastic: mouldedPlasticMaps(512),
+      chrome: chromeRoughness(512),
+    }),
+    []
+  );
+  useEffect(
+    () => () =>
+      disposeMaps(
+        maps.brushed.map,
+        maps.brushed.roughnessMap,
+        maps.brushed.normalMap,
+        maps.plastic.roughnessMap,
+        maps.plastic.normalMap,
+        maps.chrome
+      ),
+    [maps]
+  );
+  return maps;
+}
+
+type PlasticMaps = ReturnType<typeof mouldedPlasticMaps>;
+
 /**
- * Keeps the deck in frame at ANY viewport aspect, and re-frames as the cassette
- * comes and goes. A fixed camera distance fits a landscape desktop and crops
- * the deck on a portrait phone, so the distance is derived from the real
- * projected bounds: binary-search the smallest distance at which every corner
- * of the scene box projects inside the frustum. Both the loaded and the
- * unloaded framing are solved, and the camera eases between them.
+ * Keeps the deck in frame at any viewport aspect and re-frames as the cassette
+ * comes and goes. Binary-searches the smallest distance at which every corner
+ * of the scene box projects inside the frustum.
  */
 function FitCamera({ cassetteIn }: { cassetteIn: boolean }) {
   const { camera, size } = useThree();
   const dir = useMemo(() => new THREE.Vector3(0, 0.7576, 0.6531).normalize(), []);
-  const plan = useRef<{ inD: number; outD: number; inC: THREE.Vector3; outC: THREE.Vector3 } | null>(null);
+  const plan = useRef<{
+    inD: number;
+    outD: number;
+    inC: THREE.Vector3;
+    outC: THREE.Vector3;
+  } | null>(null);
   const cur = useRef<{ d: number; c: THREE.Vector3 } | null>(null);
   const inRef = useRef(cassetteIn);
   inRef.current = cassetteIn;
@@ -135,6 +174,31 @@ function FitCamera({ cassetteIn }: { cassetteIn: boolean }) {
   return null;
 }
 
+/** Rotates the scene's environment map (drei's Environment takes no rotation). */
+function EnvRotation({ y }: { y: number }) {
+  const scene = useThree((s) => s.scene);
+  useEffect(() => {
+    scene.environmentRotation = new THREE.Euler(0, y, 0);
+  }, [scene, y]);
+  return null;
+}
+
+/** A slotted screw head — small, but its absence reads as "toy". */
+function Screw({ position, r = 0.15 }: { position: [number, number, number]; r?: number }) {
+  return (
+    <group position={position}>
+      <mesh castShadow>
+        <cylinderGeometry args={[r, r, 0.06, 20]} />
+        <meshStandardMaterial color="#7d858f" metalness={0.9} roughness={0.48} />
+      </mesh>
+      <mesh position={[0, 0.033, 0]}>
+        <boxGeometry args={[r * 1.5, 0.02, r * 0.22]} />
+        <meshStandardMaterial color="#1c2026" metalness={0.4} roughness={0.72} />
+      </mesh>
+    </group>
+  );
+}
+
 interface ReelProps {
   x: number;
   packRef: React.MutableRefObject<THREE.Mesh | null>;
@@ -149,29 +213,28 @@ function Reel({ x, packRef, spinRef }: ReelProps) {
     <group position={[x, 0, 0]}>
       <mesh ref={packRef} castShadow>
         <cylinderGeometry args={[1, 1, 0.5, 64]} />
-        <meshStandardMaterial map={tape} color="#9c8d80" roughness={0.72} metalness={0.1} />
+        <meshStandardMaterial map={tape} color="#8b7d70" roughness={0.6} metalness={0.16} />
       </mesh>
       <group ref={spinRef}>
         <mesh position={[0, 0.06, 0]} castShadow>
           <cylinderGeometry args={[HUB_R, HUB_R, 0.7, 32]} />
-          <meshStandardMaterial color="#f1ebde" roughness={0.34} metalness={0.06} />
+          <meshStandardMaterial color="#f2ece0" roughness={0.28} metalness={0.08} />
         </mesh>
         {teeth.map((a, i) => (
           <mesh key={i} position={[Math.cos(a) * 0.38, 0.26, Math.sin(a) * 0.38]} rotation={[0, -a, 0]}>
             <boxGeometry args={[0.26, 0.1, 0.11]} />
-            <meshStandardMaterial color="#d8cfbc" roughness={0.45} />
+            <meshStandardMaterial color="#dad1be" roughness={0.4} />
           </mesh>
         ))}
         <mesh position={[0, 0.3, 0]}>
           <cylinderGeometry args={[0.17, 0.17, 0.09, 24]} />
-          <meshStandardMaterial color="#8f8677" roughness={0.5} metalness={0.35} />
+          <meshStandardMaterial color="#8f8677" roughness={0.42} metalness={0.42} />
         </mesh>
       </group>
     </group>
   );
 }
 
-/** The cassette: side walls plus a label on each face, and two reels. */
 function Cassette({
   fractionRef,
   playing,
@@ -198,7 +261,6 @@ function Cassette({
     [labelA, labelB]
   );
 
-  // on side B the tape runs the other way: the right reel becomes the supply
   const leftIsSupply = sideIndex === 0;
   const direction: 1 | -1 = sideIndex === 0 ? -1 : 1;
 
@@ -218,7 +280,11 @@ function Cassette({
   });
 
   const shell = (
-    <meshStandardMaterial color="#5b626d" roughness={0.3} metalness={0.3} />
+    // Plain, opaque, no micro-maps. At cassette scale the normal/roughness maps
+    // land at roughly one texel per screen pixel on the thin side walls, so
+    // they alias into speckle instead of reading as surface texture. The window
+    // in the label is what shows the mechanism, not shell transparency.
+    <meshStandardMaterial color="#4a515c" roughness={0.52} metalness={0.16} envMapIntensity={1.0} />
   );
 
   const wall = (pos: [number, number, number], size: [number, number, number]) => (
@@ -230,61 +296,89 @@ function Cassette({
 
   return (
     <group rotation={[flipped ? Math.PI : 0, 0, 0]}>
-      {/* Walls sit inside the label edges and stop short of the label planes —
-          coplanar surfaces here z-fight and flicker. */}
       {wall([0, 0, -SHELL_D / 2 + WALL_T / 2 + WALL_INSET], [SHELL_W - WALL_INSET * 2, WALL_H, WALL_T])}
-      {wall([0, 0, SHELL_D / 2 - WALL_T / 2 - WALL_INSET], [SHELL_W - WALL_INSET * 2, WALL_H, WALL_T])}
+      {/* head opening: the front wall is SPLIT so the opening is a real gap in
+          the shell rather than a box intersecting the wall, which z-fights */}
+      {[
+        [-(2.8 + (SHELL_W - 2.8) / 2), (SHELL_W - 2.8) / 2],
+        [2.8 + (SHELL_W - 2.8) / 2, (SHELL_W - 2.8) / 2],
+      ].map(([cx, w]) => (
+        <mesh key={cx} position={[cx, 0, SHELL_D / 2 - WALL_T / 2 - WALL_INSET]} castShadow receiveShadow>
+          <boxGeometry args={[w, WALL_H, WALL_T]} />
+          {shell}
+        </mesh>
+      ))}
+      <mesh position={[0, -0.18, SHELL_D / 2 - WALL_T - 0.06]}>
+        <boxGeometry args={[5.6, 0.44, 0.2]} />
+        <meshStandardMaterial color="#0d1014" roughness={0.88} metalness={0.05} />
+      </mesh>
       {wall([-SHELL_W / 2 + WALL_T / 2 + WALL_INSET, 0, 0], [WALL_T, WALL_H, SHELL_D - WALL_INSET * 2])}
       {wall([SHELL_W / 2 - WALL_T / 2 - WALL_INSET, 0, 0], [WALL_T, WALL_H, SHELL_D - WALL_INSET * 2])}
 
       <Reel x={-REEL_X} packRef={packA} spinRef={spinA} />
       <Reel x={REEL_X} packRef={packB} spinRef={spinB} />
 
-      {/* The tape path. Real tape leaves the supply pack, runs along the front
-          edge past the head, and onto the take-up pack — the guides it runs
-          over are fixed, so this does not move as the packs change size. Sits
-          just inside the label window, or it is hidden under the label. */}
+      {/* tape path along the front, over fixed guides */}
       <mesh position={[0, -0.02, 2.04]} castShadow>
         <boxGeometry args={[8.6, 0.09, 0.16]} />
-        <meshStandardMaterial color="#6a5a4c" roughness={0.42} metalness={0.15} />
+        <meshStandardMaterial color="#6a5a4c" roughness={0.4} metalness={0.16} />
       </mesh>
       {[-4.3, 4.3].map((x) => (
         <mesh key={x} position={[x, 0, 2.04]} rotation={[Math.PI / 2, 0, 0]}>
           <cylinderGeometry args={[0.16, 0.16, 0.34, 20]} />
-          <meshStandardMaterial color="#b9b1a1" roughness={0.4} metalness={0.4} />
+          <meshStandardMaterial color="#c3bbaa" roughness={0.33} metalness={0.48} />
         </mesh>
       ))}
 
-      {/* labels: side A face up, side B face down — no plate behind them, so
-          flipping the tape reveals the other label rather than a blank face */}
+      {/* write-protect tabs, set inboard so they do not intersect the wall */}
+      {[-3.3, 3.3].map((x) => (
+        <mesh key={x} position={[x, 0.22, -SHELL_D / 2 + WALL_T + 0.16]}>
+          <boxGeometry args={[0.62, 0.32, 0.22]} />
+          <meshStandardMaterial color="#616873" roughness={0.62} metalness={0.15} />
+        </mesh>
+      ))}
+
+      {(
+        [
+          [-4.35, -2.55],
+          [4.35, -2.55],
+          [-4.35, 2.55],
+          [4.35, 2.55],
+        ] as [number, number][]
+      ).map(([x, z]) => (
+        <Screw key={`${x},${z}`} position={[x, SHELL_T / 2 + 0.004, z]} r={0.11} />
+      ))}
+
       <mesh position={[0, SHELL_T / 2, 0]} rotation={[-Math.PI / 2, 0, 0]}>
         <planeGeometry args={[SHELL_W, SHELL_D]} />
-        <meshStandardMaterial map={labelA} transparent alphaTest={0.5} roughness={0.78} />
+        <meshStandardMaterial map={labelA} alphaTest={0.5} roughness={0.7} />
       </mesh>
       <mesh position={[0, -SHELL_T / 2, 0]} rotation={[Math.PI / 2, 0, 0]}>
         <planeGeometry args={[SHELL_W, SHELL_D]} />
-        <meshStandardMaterial map={labelB} transparent alphaTest={0.5} roughness={0.78} />
+        <meshStandardMaterial map={labelB} alphaTest={0.5} roughness={0.7} />
       </mesh>
     </group>
   );
 }
 
-/** A chunky transport key, labelled, depressing when active. */
 function TransportKey({
   x,
   label,
   active,
   accent,
   onPress,
+  plastic,
 }: {
   x: number;
   label: string;
   active: boolean;
   accent?: boolean;
   onPress: () => void;
+  plastic: PlasticMaps;
 }) {
   const ref = useRef<THREE.Group>(null);
   const tex = useMemo(() => makeKeyTexture(label), [label]);
+  const normalScale = useMemo(() => new THREE.Vector2(0.1, 0.1), []);
   useEffect(() => () => tex.dispose(), [tex]);
 
   useFrame((_, dt) => {
@@ -308,17 +402,21 @@ function TransportKey({
           document.body.style.cursor = 'auto';
         }}
       >
-        <RoundedBox args={[1.7, 0.36, 1.7]} radius={0.08} smoothness={4} castShadow>
+        <RoundedBox args={[1.7, 0.5, 1.7]} radius={0.07} smoothness={5} castShadow>
           <meshStandardMaterial
-            color={accent ? '#d2dae4' : '#9aa3af'}
-            roughness={0.3}
-            metalness={0.62}
+            color={accent ? '#dde4ec' : '#aab3be'}
+            roughnessMap={plastic.roughnessMap}
+            normalMap={plastic.normalMap}
+            normalScale={normalScale}
+            roughness={1}
+            metalness={0.3}
             emissive={active ? '#8dffb4' : '#000000'}
-            emissiveIntensity={active ? 0.22 : 0}
+            emissiveIntensity={active ? 0.18 : 0}
+            envMapIntensity={1.2}
           />
         </RoundedBox>
         {/* the key's function, on its face */}
-        <mesh position={[0, 0.187, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+        <mesh position={[0, 0.256, 0]} rotation={[-Math.PI / 2, 0, 0]}>
           <planeGeometry args={[1.5, 1.5]} />
           <meshBasicMaterial map={tex} transparent depthWrite={false} />
         </mesh>
@@ -328,11 +426,16 @@ function TransportKey({
           <meshBasicMaterial color={active ? '#8dffb4' : '#3a4048'} />
         </mesh>
       </group>
+      {/* recessed collar the key sits in — without it the keys read as
+          stickers on a flat surface */}
+      <mesh position={[0, -0.3, 0]} receiveShadow>
+        <boxGeometry args={[1.88, 0.16, 1.88]} />
+        <meshStandardMaterial color="#171c22" roughness={0.85} metalness={0.2} />
+      </mesh>
     </group>
   );
 }
 
-/** Mechanical 4-digit counter, drawn to a canvas texture. */
 function Counter({ elapsedRef }: { elapsedRef: React.MutableRefObject<number> }) {
   const { texture, canvas, ctx } = useMemo(() => {
     const c = document.createElement('canvas');
@@ -373,7 +476,6 @@ function Counter({ elapsedRef }: { elapsedRef: React.MutableRefObject<number> })
   );
 }
 
-/** Decorative level meter that bounces while the tape runs. */
 function VuMeters({ playing }: { playing: boolean }) {
   const bars = useRef<THREE.Group>(null);
   useFrame((state) => {
@@ -414,9 +516,9 @@ export interface DeckProps {
 function Scene({ deck, cassetteIn, flipped, onTransport, elapsedRef }: DeckProps) {
   const cassette = useRef<THREE.Group>(null);
   const playing = deck.status === 'playing';
+  const maps = useSurfaceMaps();
+  const plasticNormal = useMemo(() => new THREE.Vector2(0.08, 0.08), []);
 
-  // out of the deck the cassette hovers above and to the right, tipped over;
-  // inserting it brings it in, levels it, and lowers it into the well
   useFrame((state, dt) => {
     if (!cassette.current) return;
     const bob = cassetteIn ? 0 : Math.sin(state.clock.elapsedTime * 1.4) * 0.14;
@@ -439,40 +541,57 @@ function Scene({ deck, cassetteIn, flipped, onTransport, elapsedRef }: DeckProps
 
   return (
     <>
-      <ambientLight intensity={0.45} />
+      {/* A real product-photography HDRI (Poly Haven, CC0) does the heavy
+          lifting. Rotated so its very hot strobe sits behind the camera rather
+          than reflecting straight into the lens as a blown-out blob. */}
+      <Environment files={`${import.meta.env.BASE_URL}hdri/studio_small_03_1k.hdr`} />
+      <EnvRotation y={2.35} />
+
+      <ambientLight intensity={0.12} />
       <directionalLight
-        position={[7, 14, 9]}
-        intensity={2.2}
+        position={[7, 15, 9]}
+        intensity={1.7}
         castShadow
         shadow-mapSize={[2048, 2048]}
         shadow-bias={-0.0006}
+        shadow-normalBias={0.02}
       >
         <orthographicCamera attach="shadow-camera" args={[-18, 18, 18, -18, 1, 46]} />
       </directionalLight>
-      <directionalLight position={[-9, 7, -7]} intensity={0.5} />
-      <pointLight position={[0, 6, 5]} intensity={24} color="#8dffb4" distance={22} />
+      <spotLight
+        position={[-9, 11, 7]}
+        angle={0.75}
+        penumbra={1}
+        intensity={45}
+        castShadow
+        shadow-mapSize={[1024, 1024]}
+      />
+      <pointLight position={[0, 5.5, 4.5]} intensity={11} color="#8dffb4" distance={20} decay={2} />
 
-      {/* studio-ish reflections without fetching an HDRI */}
-      <Environment resolution={256}>
-        <Lightformer intensity={2.6} position={[0, 9, 0]} rotation={[Math.PI / 2, 0, 0]} scale={[24, 24, 1]} />
-        <Lightformer intensity={1.2} position={[-10, 4, 7]} rotation={[0, Math.PI / 3, 0]} scale={[11, 11, 1]} />
-        <Lightformer intensity={1.0} position={[10, 4, -7]} rotation={[0, -Math.PI / 3, 0]} scale={[11, 11, 1]} />
-        <Lightformer intensity={0.7} position={[0, -7, 0]} rotation={[-Math.PI / 2, 0, 0]} scale={[24, 24, 1]} />
-      </Environment>
-
-      {/* deck body */}
+      {/* deck body: brushed aluminium */}
       <RoundedBox
         args={[DECK_W, DECK_H, DECK_D]}
-        radius={0.32}
-        smoothness={5}
+        radius={0.34}
+        smoothness={6}
         position={[0, -DECK_H / 2 - WELL_DEPTH, 0]}
         receiveShadow
         castShadow
       >
-        <meshStandardMaterial color="#242a33" roughness={0.46} metalness={0.58} />
+        <meshPhysicalMaterial
+          map={maps.brushed.map}
+          roughnessMap={maps.brushed.roughnessMap}
+          color="#5b6472"
+          roughness={0.85}
+          metalness={0.95}
+          // Real brushed metal reads through ANISOTROPIC reflection, not a bumpy
+          // normal map. A per-texel normal here just speckles into visible grain.
+          anisotropy={0.78}
+          anisotropyRotation={0}
+          envMapIntensity={1.25}
+        />
       </RoundedBox>
 
-      {/* well walls — a rim, so the cassette drops into a real recess */}
+      {/* well walls: moulded dark plastic */}
       {[
         { pos: [-(DECK_W + WELL_W) / 4, -WELL_DEPTH / 2, 0], size: [sideWall, WELL_DEPTH, DECK_D] },
         { pos: [(DECK_W + WELL_W) / 4, -WELL_DEPTH / 2, 0], size: [sideWall, WELL_DEPTH, DECK_D] },
@@ -483,36 +602,107 @@ function Scene({ deck, cassetteIn, flipped, onTransport, elapsedRef }: DeckProps
           key={i}
           args={w.size as [number, number, number]}
           radius={0.07}
-          smoothness={3}
+          smoothness={4}
           position={w.pos as [number, number, number]}
           receiveShadow
           castShadow
         >
-          <meshStandardMaterial color="#2d343f" roughness={0.42} metalness={0.52} />
+          <meshStandardMaterial
+            roughnessMap={maps.plastic.roughnessMap}
+            normalMap={maps.plastic.normalMap}
+            normalScale={plasticNormal}
+            color="#353d49"
+            roughness={1}
+            metalness={0.34}
+            envMapIntensity={0.9}
+          />
         </RoundedBox>
       ))}
 
-      {/* well floor */}
+      {/* well floor, with a faint green wash from the lamp */}
       <mesh position={[0, -WELL_DEPTH + 0.015, 0]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
         <planeGeometry args={[WELL_W, WELL_D]} />
-        <meshStandardMaterial color="#12171d" roughness={0.8} metalness={0.2} />
+        <meshStandardMaterial
+          color="#161c23"
+          roughness={0.5}
+          metalness={0.32}
+          emissive="#1d5c3c"
+          emissiveIntensity={0.2}
+        />
       </mesh>
 
-      {/* chrome rim around the well mouth — a frame, never a slab across the
-          opening, or it would hide the reels */}
+      {/* chrome rim: a frame, never a slab across the opening */}
       {[
-        { pos: [0, 0.02, -(WELL_D / 2 + 0.17)], size: [WELL_W + 0.8, 0.07, 0.34] },
-        { pos: [0, 0.02, WELL_D / 2 + 0.17], size: [WELL_W + 0.8, 0.07, 0.34] },
-        { pos: [-(WELL_W / 2 + 0.17), 0.02, 0], size: [0.34, 0.07, WELL_D] },
-        { pos: [WELL_W / 2 + 0.17, 0.02, 0], size: [0.34, 0.07, WELL_D] },
+        { pos: [0, 0.02, -(WELL_D / 2 + 0.17)], size: [WELL_W + 0.8, 0.08, 0.34] },
+        { pos: [0, 0.02, WELL_D / 2 + 0.17], size: [WELL_W + 0.8, 0.08, 0.34] },
+        { pos: [-(WELL_W / 2 + 0.17), 0.02, 0], size: [0.34, 0.08, WELL_D] },
+        { pos: [WELL_W / 2 + 0.17, 0.02, 0], size: [0.34, 0.08, WELL_D] },
       ].map((b, i) => (
         <mesh key={i} position={b.pos as [number, number, number]} castShadow>
           <boxGeometry args={b.size as [number, number, number]} />
-          <meshStandardMaterial color="#8f98a3" roughness={0.22} metalness={0.95} />
+          <meshStandardMaterial
+            color="#eff4f9"
+            roughnessMap={maps.chrome}
+            roughness={1}
+            metalness={1}
+            envMapIntensity={1.8}
+          />
         </mesh>
       ))}
 
-      {/* back strip: counter + level meter */}
+      {/* top-plate seams */}
+      {[-7.2, 7.2].map((x) => (
+        <mesh key={x} position={[x, 0.012, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+          <planeGeometry args={[0.05, DECK_D - 1.4]} />
+          <meshStandardMaterial color="#161b21" roughness={0.9} />
+        </mesh>
+      ))}
+
+      {/* top-plate screws */}
+      {(
+        [
+          [-9.1, -5.7],
+          [9.1, -5.7],
+          [-9.1, 5.7],
+          [9.1, 5.7],
+        ] as [number, number][]
+      ).map(([x, z]) => (
+        <Screw key={`${x},${z}`} position={[x, 0.02, z]} r={0.17} />
+      ))}
+
+      {/* rear connector panel */}
+      <group position={[0, -DECK_H / 2 - WELL_DEPTH + 0.66, -DECK_D / 2 - 0.02]}>
+        <mesh rotation={[Math.PI / 2, 0, 0]}>
+          <planeGeometry args={[9.4, 1.6]} />
+          <meshStandardMaterial color="#14181d" roughness={0.72} metalness={0.32} />
+        </mesh>
+        {[-3.0, -2.0, 2.0, 3.0].map((x) => (
+          <mesh key={x} position={[x, 0, 0.035]} rotation={[Math.PI / 2, 0, 0]}>
+            <cylinderGeometry args={[0.32, 0.32, 0.2, 20]} />
+            <meshStandardMaterial color="#cfa851" metalness={1} roughness={0.28} />
+          </mesh>
+        ))}
+        <mesh position={[0, 0, 0.035]} rotation={[Math.PI / 2, 0, 0]}>
+          <cylinderGeometry args={[0.34, 0.34, 0.24, 20]} />
+          <meshStandardMaterial color="#2a2f36" metalness={0.7} roughness={0.42} />
+        </mesh>
+      </group>
+
+      {/* rubber feet */}
+      {(
+        [
+          [-8.4, -5.0],
+          [8.4, -5.0],
+          [-8.4, 5.0],
+          [8.4, 5.0],
+        ] as [number, number][]
+      ).map(([x, z]) => (
+        <mesh key={`${x},${z}`} position={[x, -DECK_H - WELL_DEPTH - 0.1, z]} castShadow>
+          <cylinderGeometry args={[0.5, 0.44, 0.24, 24]} />
+          <meshStandardMaterial color="#14171b" roughness={0.95} metalness={0.05} />
+        </mesh>
+      ))}
+
       <group position={[0, 0.02, -(WELL_D / 2 + frontWall / 2)]}>
         <group position={[-5.4, 0, 0]}>
           <Counter elapsedRef={elapsedRef} />
@@ -522,8 +712,7 @@ function Scene({ deck, cassetteIn, flipped, onTransport, elapsedRef }: DeckProps
         </group>
       </group>
 
-      {/* front strip: transport keys */}
-      <group position={[0, 0.26, WELL_D / 2 + frontWall / 2]}>
+      <group position={[0, 0.34, WELL_D / 2 + frontWall / 2]}>
         {[
           { label: 'REW', x: -5.6, active: false, onPress: () => deck.prev() },
           { label: 'PLAY', x: -3.3, active: playing, accent: true, onPress: () => onTransport('play') },
@@ -539,11 +728,11 @@ function Scene({ deck, cassetteIn, flipped, onTransport, elapsedRef }: DeckProps
             active={k.active}
             accent={k.accent}
             onPress={k.onPress}
+            plastic={maps.plastic}
           />
         ))}
       </group>
 
-      {/* the cassette */}
       <group ref={cassette} position={[CASSETTE_OUT_X, CASSETTE_OUT_Y, CASSETTE_OUT_Z]}>
         <Cassette
           fractionRef={deck.fractionRef}
@@ -552,10 +741,6 @@ function Scene({ deck, cassetteIn, flipped, onTransport, elapsedRef }: DeckProps
           flipped={flipped}
         />
       </group>
-
-      {/* no ContactShadows: the deck floats in a starfield with no ground under
-          it, so a contact patch reads as a clipped artifact rather than a
-          shadow */}
     </>
   );
 }
@@ -565,11 +750,27 @@ export default function Deck(props: DeckProps) {
     <Canvas
       shadows={{ type: THREE.PCFSoftShadowMap }}
       dpr={[1, 2]}
-      gl={{ antialias: true, alpha: true }}
+      gl={{
+        antialias: true,
+        alpha: true,
+        toneMapping: THREE.ACESFilmicToneMapping,
+        toneMappingExposure: 0.86,
+      }}
       camera={{ fov: 34, position: [0, 16, 14] }}
     >
       <FitCamera cassetteIn={props.cassetteIn} />
       <Scene {...props} />
+      <EffectComposer multisampling={0}>
+        <Bloom intensity={0.22} luminanceThreshold={0.9} luminanceSmoothing={0.2} mipmapBlur />
+        <ChromaticAberration
+          blendFunction={BlendFunction.NORMAL}
+          offset={new THREE.Vector2(0.0005, 0.0006)}
+          radialModulation={false}
+          modulationOffset={0}
+        />
+        <Vignette eskil={false} offset={0.3} darkness={0.66} />
+        <Noise premultiply blendFunction={BlendFunction.OVERLAY} opacity={0.018} />
+      </EffectComposer>
     </Canvas>
   );
 }

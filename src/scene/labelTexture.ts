@@ -59,11 +59,13 @@ export function makeTapeTexture(): THREE.CanvasTexture {
   const ctx = c.getContext('2d')!;
   ctx.fillStyle = '#241c17';
   ctx.fillRect(0, 0, S, S);
-  for (let r = 1.5; r < S / 2; r += 1.6) {
+  // Ring spacing well above one texel: near-Nyquist rings alias into a
+  // shimmering sparkle instead of reading as wound tape.
+  for (let r = 2; r < S / 2; r += 4) {
     ctx.beginPath();
     ctx.arc(S / 2, S / 2, r, 0, Math.PI * 2);
-    ctx.strokeStyle = r % 3.2 < 1.6 ? 'rgba(255,236,212,0.09)' : 'rgba(0,0,0,0.34)';
-    ctx.lineWidth = 0.9;
+    ctx.strokeStyle = r % 8 < 4 ? 'rgba(255,236,212,0.05)' : 'rgba(0,0,0,0.2)';
+    ctx.lineWidth = 1.6;
     ctx.stroke();
   }
   const t = new THREE.CanvasTexture(c);
